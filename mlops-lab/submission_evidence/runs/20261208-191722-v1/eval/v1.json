@@ -1,0 +1,42 @@
+{
+  "model": "runs/20261208-191722-v1",
+  "dataset": "v1",
+  "split": "test",
+  "evaluated_at": "2026-12-08T22:29:33.830042+00:00",
+  "overall": {
+    "n_pairs": 135,
+    "mean_inliers": 222.3,
+    "mean_inlier_ratio": 0.829,
+    "acc@1px": 0.57,
+    "acc@3px": 0.881,
+    "acc@5px": 0.933
+  },
+  "by_slice": {
+    "clean": {
+      "n_pairs": 135,
+      "mean_inliers": 222.3,
+      "mean_inlier_ratio": 0.829,
+      "acc@1px": 0.57,
+      "acc@3px": 0.881,
+      "acc@5px": 0.933
+    }
+  },
+  "by_kind": {
+    "i": {
+      "n_pairs": 75,
+      "mean_inliers": 239.9,
+      "mean_inlier_ratio": 0.862,
+      "acc@1px": 0.747,
+      "acc@3px": 0.96,
+      "acc@5px": 0.987
+    },
+    "v": {
+      "n_pairs": 60,
+      "mean_inliers": 200.3,
+      "mean_inlier_ratio": 0.787,
+      "acc@1px": 0.35,
+      "acc@3px": 0.783,
+      "acc@5px": 0.867
+    }
+  }
+}

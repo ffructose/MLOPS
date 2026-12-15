@@ -1,0 +1,66 @@
+"""Step 5: the release gate. Promote a run only if it beats production on the same dataset.
+
+Gate rules (both must hold):
+  1. overall acc@3px(candidate) >= overall acc@3px(production) + --min-gain
+  2. on every slice, acc@3px(candidate) >= acc@3px(production) - --max-slice-drop
+On a pass: copy the run to models/matcher/v<N+1>/ and point production.json at it.
+On a fail: exit code 1, production untouched.
+"""
+import argparse
+import re
+import sys
+from datetime import datetime, timezone
+
+from common import storage
+
+METRIC = "acc@3px"
+
+
+def load_eval(uri, dataset):
+    bucket, prefix = storage.split_uri(uri)
+    key = f"{prefix}/eval/{dataset}.json"
+    if not storage.exists(bucket, key):
+        sys.exit(f"missing {bucket}/{key}. Run: evaluate --model {uri} --dataset {dataset}")
+    return storage.get_json(bucket, key)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--candidate", required=True, help="runs/<run_id>")
+    ap.add_argument("--dataset", required=True)
+    ap.add_argument("--min-gain", type=float, default=0.01, help="a tie is not an improvement")
+    ap.add_argument("--max-slice-drop", type=float, default=0.02)
+    args = ap.parse_args()
+
+    prod = storage.get_json("models", "matcher/production.json")
+    prod_uri = f"models/matcher/{prod['version']}"
+    cand_eval, prod_eval = load_eval(args.candidate, args.dataset), load_eval(prod_uri, args.dataset)
+
+    c, p = cand_eval["overall"][METRIC], prod_eval["overall"][METRIC]
+    checks = [(f"overall {METRIC}", c, p, c >= p + args.min_gain)]
+    for name, stats in prod_eval["by_slice"].items():
+        cs = cand_eval["by_slice"].get(name, {}).get(METRIC, 0.0)
+        checks.append((f"slice={name} {METRIC}", cs, stats[METRIC], cs >= stats[METRIC] - args.max_slice_drop))
+
+    print(f"candidate {args.candidate} vs production {prod_uri} on dataset {args.dataset}")
+    for name, cv, pv, ok in checks:
+        print(f"  {'PASS' if ok else 'FAIL'}  {name:28s} candidate={cv:.3f}  production={pv:.3f}")
+    if not all(ok for *_, ok in checks):
+        sys.exit("gate FAILED: production unchanged")
+
+    versions = [int(m.group(1)) for k in storage.list_keys("models", "matcher/v")
+                if (m := re.match(r"matcher/v(\d+)/", k))]
+    new_version = f"v{max(versions) + 1}"
+    cand_bucket, cand_prefix = storage.split_uri(args.candidate)
+    storage.copy_prefix(cand_bucket, cand_prefix, "models", f"matcher/{new_version}")
+    storage.put_json("models", f"matcher/{new_version}/lineage.json", {
+        "from_run": args.candidate, "dataset": args.dataset, "replaced": prod["version"],
+        "gate": [{"check": n, "candidate": cv, "production": pv} for n, cv, pv, _ in checks],
+        "promoted_at": datetime.now(timezone.utc).isoformat(),
+    })
+    storage.put_json("models", "matcher/production.json", {"version": new_version, "previous": prod["version"]})
+    print(f"gate PASSED: production is now {new_version} (was {prod['version']})")
+
+
+if __name__ == "__main__":
+    main()

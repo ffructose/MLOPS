@@ -1,0 +1,30 @@
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+
+# HPatches dataset
+data/
+
+# Python generated files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Python virtual environments
+.venv/
+venv/
+
+# Logs and temporary files
+*.log
+*.tmp
+.pytest_cache/
+
+# IDE settings
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db

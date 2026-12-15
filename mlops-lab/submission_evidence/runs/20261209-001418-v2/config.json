@@ -1,0 +1,14 @@
+{
+  "dataset": "v2",
+  "epochs": 6,
+  "batch": 256,
+  "lr": 0.001,
+  "temperature": 0.05,
+  "ratio": 0.9,
+  "hard_weight": 8,
+  "seed": 0,
+  "run_id": "20261209-001418-v2",
+  "n_pairs": 846,
+  "n_patches": 119908,
+  "n_hard_patches": 39307
+}

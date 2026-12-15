@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: mlops-lab
+    folder: MLOps lab
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

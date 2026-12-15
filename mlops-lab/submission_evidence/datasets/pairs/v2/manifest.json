@@ -1,0 +1,22 @@
+{
+  "version": "v2",
+  "parent": "v1",
+  "created_at": "2026-12-08T23:33:01.534771+00:00",
+  "source": "base + Kafka pairs.hard + night test slice",
+  "n_hard_mined": 511,
+  "n_pairs": 1226,
+  "counts": {
+    "stream/i/clean": 60,
+    "stream/v/clean": 50,
+    "test/i/clean": 75,
+    "test/i/night": 75,
+    "test/v/clean": 60,
+    "test/v/night": 60,
+    "train/i/clean": 150,
+    "train/i/hard_day": 200,
+    "train/i/night": 115,
+    "train/v/clean": 185,
+    "train/v/hard_day": 100,
+    "train/v/night": 96
+  }
+}
