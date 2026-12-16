@@ -27,7 +27,7 @@ INLIER_RATIO = Histogram("matcher_inlier_ratio", "RANSAC inliers / tentative mat
     buckets=[0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
 INLIERS = Histogram("matcher_inliers", "RANSAC inlier count", ["model_version", "camera"],
     buckets=[5, 10, 25, 50, 100, 200, 400, 800])
-LATENCY = Histogram("matcher_latency_seconds", "Time per pair", ["stage"],
+LATENCY = Histogram("matcher_latency_seconds", "Time per pair", ["stage", "camera", "model_version"],
     buckets=[0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10])
 MODEL_INFO = Gauge("matcher_model_info", "Model version currently served (value is always 1)", ["model_version"])
 
@@ -64,10 +64,10 @@ def handle(msg, holder, producer):
     PAIRS.labels(status=status, **labels).inc()
     INLIER_RATIO.labels(**labels).observe(res["inlier_ratio"])
     INLIERS.labels(**labels).observe(res["n_inliers"])
-    LATENCY.labels("load").observe(t1 - t0)
-    LATENCY.labels("describe").observe(res["describe_s"])
-    LATENCY.labels("match_ransac").observe(res["match_s"])
-    LATENCY.labels("total").observe(time.perf_counter() - t0)
+    LATENCY.labels(stage="load", **labels).observe(t1 - t0)
+    LATENCY.labels(stage="describe", **labels).observe(res["describe_s"])
+    LATENCY.labels(stage="match_ransac", **labels).observe(res["match_s"])
+    LATENCY.labels(stage="total", **labels).observe(time.perf_counter() - t0)
 
     result = {**msg, "model_version": holder.version, "status": status, "n_matches": res["n_matches"],
               "n_inliers": res["n_inliers"], "inlier_ratio": round(res["inlier_ratio"], 4),

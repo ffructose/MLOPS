@@ -63,8 +63,70 @@ class PatchNet(nn.Module):
         return F.normalize(self.net(x).flatten(1), dim=1)
 
 
+class ResidualBlock(nn.Module):
+    def __init__(self, channels=128):
+        super().__init__()
+        self.branch = nn.Sequential(
+            nn.Conv2d(channels, 32, 1, bias=False),
+            nn.BatchNorm2d(32), nn.ReLU(inplace=True),
+            nn.Conv2d(32, 32, 3, padding=1, bias=False),
+            nn.BatchNorm2d(32), nn.ReLU(inplace=True),
+            nn.Conv2d(32, channels, 1, bias=False),
+            nn.BatchNorm2d(channels),
+        )
+
+    def forward(self, x):
+        return F.relu(x + self.branch(x))
+
+
+class ResidualPatchNet(PatchNet):
+    """PatchNet with a low-cost bottleneck residual block before dropout."""
+    def __init__(self, dim=128):
+        super().__init__(dim)
+        layers = list(self.net.children())
+        insert_at = next(i for i, layer in enumerate(layers)
+                         if isinstance(layer, nn.Dropout))
+        layers.insert(insert_at, ResidualBlock())
+        self.net = nn.Sequential(*layers)
+
+
+def build_model(architecture):
+    if architecture == "patchnet":
+        return PatchNet()
+    if architecture == "residual":
+        return ResidualPatchNet()
+    raise ValueError(f"Unknown architecture: {architecture}")
+
+
 def patches_to_tensor(patches):
     return torch.from_numpy(patches).float().unsqueeze(1) / 255.0
+
+
+def enhance_low_light(img):
+    """Denoise and restore contrast in dark, low-contrast images."""
+    low, high = np.percentile(img, [5, 95])
+
+    # Apply enhancement only to dark, low-contrast images.
+    if img.mean() > 65 or high > 100 or high - low > 85:
+        return img, False
+
+    denoised = cv2.fastNlMeansDenoising(
+        img, None, 12, 7, 21
+    )
+
+    low, high = np.percentile(denoised, [1, 99])
+
+    if high - low < 3:
+        return img, False
+
+    enhanced = (
+        (denoised.astype(np.float32) - low)
+        * 255.0 / (high - low)
+    )
+
+    enhanced = np.clip(enhanced, 0, 255).astype(np.uint8)
+
+    return enhanced, True
 
 
 class Matcher:
@@ -85,7 +147,7 @@ class Matcher:
         spec = storage.get_json(bucket, f"{prefix}/model.json")
         net = None
         if spec["type"] == "cnn":
-            net = PatchNet()
+            net = build_model(spec.get("architecture", "patchnet"))
             state = torch.load(io.BytesIO(storage.get_bytes(bucket, f"{prefix}/{spec['weights']}")), map_location="cpu")
             net.load_state_dict(state)
             net.eval()
@@ -106,6 +168,68 @@ class Matcher:
         return kps, desc
 
     def match_pair(self, img_a, img_b):
+        candidate = self._match_pair(img_a, img_b)
+        result = dict(candidate)
+
+        if self.spec.get("hybrid", False) and self.spec["type"] == "cnn":
+            baseline = Matcher({
+                "type": "sift",
+                "ratio": 0.8
+            })._match_pair(img_a, img_b)
+
+            use_cnn = (
+                candidate["H"] is not None
+                and (
+                    baseline["H"] is None
+                    or (
+                        candidate["n_inliers"] >= baseline["n_inliers"] + 5
+                        and candidate["inlier_ratio"] >= baseline["inlier_ratio"]
+                    )
+                )
+            )
+
+            result = dict(candidate if use_cnn else baseline)
+
+            for key in ("describe_s", "match_s"):
+                result[key] = candidate[key] + baseline[key]
+
+        if not self.spec.get("lowlight_preprocess", False):
+            return result
+
+        t0 = time.perf_counter()
+
+        enhanced_a, changed_a = enhance_low_light(img_a)
+        enhanced_b, changed_b = enhance_low_light(img_b)
+
+        result["describe_s"] += time.perf_counter() - t0
+
+        if not (changed_a or changed_b):
+            return result
+
+        enhanced = Matcher({
+            "type": "sift",
+            "ratio": 0.8
+        })._match_pair(enhanced_a, enhanced_b)
+
+        use_enhanced = (
+            enhanced["H"] is not None
+            and np.isfinite(enhanced["H"]).all()
+            and enhanced["n_inliers"] >= 8
+            and enhanced["inlier_ratio"] >= 0.35
+            and (
+                result["H"] is None
+                or enhanced["n_inliers"] >= result["n_inliers"] + 3
+            )
+        )
+
+        selected = dict(enhanced if use_enhanced else result)
+
+        for key in ("describe_s", "match_s"):
+            selected[key] = result[key] + enhanced[key]
+
+        return selected
+
+    def _match_pair(self, img_a, img_b):
         t0 = time.perf_counter()
         kps_a, d_a = self.describe(img_a)
         kps_b, d_b = self.describe(img_b)

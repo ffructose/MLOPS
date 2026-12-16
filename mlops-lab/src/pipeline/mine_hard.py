@@ -42,7 +42,13 @@ def night_test_slice(batches):
 
 def build_dataset(spark, hard, base_version, version):
     base = spark.read.parquet(lake("datasets", f"pairs/{base_version}/pairs")).select(*COLUMNS)
-    labels = (base.filter(F.col("split") == "stream")
+    # Reserve half the stream scenes for future traffic. Move mined scenes
+    # out of stream completely, keeping train/test/stream group-disjoint.
+    stream_scenes = sorted(r.seq for r in base.filter(F.col("split") == "stream").select("seq").distinct().collect())
+    if len(stream_scenes) < 2:
+        raise RuntimeError("Need at least two stream scenes")
+    mineable = stream_scenes[::2]
+    labels = (base.filter((F.col("split") == "stream") & F.col("seq").isin(mineable))
                   .select(F.col("pair_id").alias("source_pair_id"), "seq", "kind", "h"))
     hard_train = (hard.dropDuplicates(["pair_id"])
                       .join(labels, "source_pair_id")                         # simulated labelling
@@ -53,7 +59,15 @@ def build_dataset(spark, hard, base_version, version):
                       .mapInPandas(night_test_slice, base.schema))
 
     out = lake("datasets", f"pairs/{version}/pairs")
-    base.unionByName(hard_train).unionByName(night_test).write.mode("errorifexists").parquet(out)
+    hard_train = hard_train.cache()
+    n_hard = hard_train.count()
+    if n_hard == 0:
+        raise RuntimeError("No eligible hard cases. Send more night traffic before mining.")
+    moved = hard_train.select("seq").distinct()
+    retained = base.join(moved, "seq", "left_anti")
+    # Keep original clean pairs from mined scenes, now assigned to train.
+    moved_clean = base.join(moved, "seq", "inner").withColumn("split", F.lit("train")).select(*COLUMNS)
+    retained.select(*COLUMNS).unionByName(moved_clean).unionByName(hard_train).unionByName(night_test).write.mode("errorifexists").parquet(out)
 
     written = spark.read.parquet(out)
     counts = {f"{r['split']}/{r['kind']}/{r['slice']}": r["count"]
@@ -62,7 +76,7 @@ def build_dataset(spark, hard, base_version, version):
         "version": version, "parent": base_version,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "source": "base + Kafka pairs.hard + night test slice",
-        "n_hard_mined": hard_train.count(), "n_pairs": sum(counts.values()), "counts": dict(sorted(counts.items())),
+        "n_hard_mined": n_hard, "n_pairs": sum(counts.values()), "counts": dict(sorted(counts.items())),
     }
     storage.put_json("datasets", f"pairs/{version}/manifest.json", manifest)
     print(manifest)

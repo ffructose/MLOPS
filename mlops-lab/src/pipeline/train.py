@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from common import storage
-from common.features import PatchNet, detect, extract_patches, patches_to_tensor
+from common.features import build_model, detect, extract_patches, patches_to_tensor
 
 GT_PX = 2.0           # a keypoint pair is a true correspondence if H maps one within 2 px of the other
 MAX_PER_PAIR = 300    # cap so that no single pair dominates
@@ -55,11 +55,17 @@ def build_training_set(pairs):
     return np.concatenate(all_a), np.concatenate(all_b), np.concatenate(all_hard)
 
 
-def augment(x):
+def augment(x, robust=False):
     """Light photometric jitter so the network does not overfit to exact pixel values."""
     gain = torch.empty(x.shape[0], 1, 1, 1).uniform_(0.7, 1.3)
     bias = torch.empty(x.shape[0], 1, 1, 1).uniform_(-0.1, 0.1)
-    return (x * gain + bias).clamp(0, 1)
+    x = (x * gain + bias).clamp(0, 1)
+    if robust:
+        if random.random() < 0.35:
+            x = F.avg_pool2d(x, kernel_size=3, stride=1, padding=1)
+        sigma = torch.empty(x.shape[0], 1, 1, 1).uniform_(0.0, 0.06)
+        x = x + torch.randn_like(x) * sigma
+    return x.clamp(0, 1)
 
 
 def info_nce(d_a, d_b, temperature):
@@ -69,7 +75,18 @@ def info_nce(d_a, d_b, temperature):
     return 0.5 * (F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target))
 
 
+def hard_negative_loss(d_a, d_b, margin=0.2):
+    similarity = d_a @ d_b.T
+    positive = similarity.diag()
+    mask = torch.eye(len(d_a), dtype=torch.bool, device=d_a.device)
+    negatives = similarity.masked_fill(mask, float("-inf"))
+    a = F.relu(margin + negatives.max(dim=1).values - positive)
+    b = F.relu(margin + negatives.max(dim=0).values - positive)
+    return 0.5 * (a.mean() + b.mean())
+
+
 def main():
+    started = time.monotonic()
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", required=True, help="dataset version, e.g. v1")
     ap.add_argument("--epochs", type=int, default=6)
@@ -80,7 +97,20 @@ def main():
     ap.add_argument("--hard-weight", type=int, default=8,
                     help="each epoch shows every patch from a mined (non-clean) pair this many times")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--architecture", choices=["patchnet", "residual"], default="residual")
+    ap.add_argument("--hard-loss-weight", type=float, default=0.5)
+    ap.add_argument("--margin", type=float, default=0.2)
+    ap.add_argument("--robust-augment", action="store_true")
+    ap.add_argument("--hybrid", action="store_true", help="quality-aware CNN/SIFT selection")
+    ap.add_argument("--max-clean-pairs", type=int, default=160)
+    ap.add_argument("--max-hard-pairs", type=int, default=100)
+    ap.add_argument("--max-steps", type=int, default=100, help="maximum batches per epoch")
+    ap.add_argument("--threads", type=int, default=2)
     args = ap.parse_args()
+    if min(args.epochs, args.max_steps, args.threads, args.max_clean_pairs, args.max_hard_pairs) < 1 or args.batch < 2:
+        ap.error("positive limits and batch >= 2 required")
+    torch.set_num_threads(args.threads)
+    cv2.setNumThreads(1)
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -90,27 +120,38 @@ def main():
 
     pairs = storage.read_table("datasets", f"pairs/{args.dataset}/pairs")
     pairs = pairs[pairs["split"] == "train"].reset_index(drop=True)
+    clean = pairs[pairs["slice"] == "clean"].sort_values("pair_id")
+    mined = pairs[pairs["slice"] != "clean"].sort_values("pair_id")
+    clean = clean.sample(n=min(len(clean), args.max_clean_pairs), random_state=args.seed)
+    mined = mined.sample(n=min(len(mined), args.max_hard_pairs), random_state=args.seed)
+    import pandas as pd
+    pairs = pd.concat([clean, mined], ignore_index=True)
     print(f"{len(pairs)} training pairs; slices: {pairs['slice'].value_counts().to_dict()}")
     pa, pb, hard = build_training_set(pairs)
     print(f"{len(pa)} patch correspondences, {int(hard.sum())} of them from mined pairs")
     # mined pairs give few correspondences (that is why they are hard): oversample them
     epoch_index = np.concatenate([np.flatnonzero(~hard)] + [np.flatnonzero(hard)] * args.hard_weight)
 
-    net = PatchNet()
+    net = build_model(args.architecture)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     history = []
     for epoch in range(1, args.epochs + 1):
         net.train()
         t0, losses, accs = time.time(), [], []
-        order = np.random.permutation(epoch_index)
+        order = np.random.permutation(epoch_index)[:args.max_steps * args.batch]
+        if len(order) < args.batch:
+            raise RuntimeError("Not enough correspondences for one full batch; reduce --batch")
         for start in range(0, len(order) - args.batch + 1, args.batch):
             idx = order[start:start + args.batch]
-            x_a, x_b = augment(patches_to_tensor(pa[idx])), augment(patches_to_tensor(pb[idx]))
+            x_a = augment(patches_to_tensor(pa[idx]), args.robust_augment)
+            x_b = augment(patches_to_tensor(pb[idx]), args.robust_augment)
             if random.random() < 0.5:   # make the roles of A and B symmetric
                 x_a, x_b = x_b, x_a
             d_a, d_b = net(x_a), net(x_b)
             loss = info_nce(d_a, d_b, args.temperature)
+            if args.hard_loss_weight:
+                loss = loss + args.hard_loss_weight * hard_negative_loss(d_a, d_b, args.margin)
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -125,11 +166,11 @@ def main():
     buf = io.BytesIO()
     torch.save(net.state_dict(), buf)
     storage.put_bytes("runs", f"{prefix}/weights.pt", buf.getvalue())
-    storage.put_json("runs", f"{prefix}/model.json", {"type": "cnn", "ratio": args.ratio, "weights": "weights.pt"})
+    storage.put_json("runs", f"{prefix}/model.json", {"type": "cnn", "ratio": args.ratio, "weights": "weights.pt", "architecture": args.architecture, "hybrid": args.hybrid})
     storage.put_json("runs", f"{prefix}/config.json", {**vars(args), "run_id": run_id, "n_pairs": len(pairs),
                                                        "n_patches": int(len(pa)),
                                                        "n_hard_patches": int(hard.sum())})
-    storage.put_json("runs", f"{prefix}/metrics.json", {"train": history})
+    storage.put_json("runs", f"{prefix}/metrics.json", {"train": history, "total_seconds": round(time.monotonic() - started, 1)})
     print(f"saved runs/{prefix}  ->  next: evaluate --model runs/{prefix} --dataset {args.dataset}")
 
 
